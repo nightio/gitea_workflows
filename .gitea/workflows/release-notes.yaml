@@ -1,0 +1,127 @@
+name: Auto-Generate Release Notes
+
+on:
+  workflow_call: 
+
+env:
+  # Commit format: "- %s (%h)" produces "- commit message (short-hash)"
+  # Add author with: "- %s (%h) - %an"
+  COMMIT_FORMAT: "- %s (%h)"
+
+jobs:
+  update-release-notes:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🔍 Find Previous Release
+        id: previous_release
+        run: |
+          set -e
+
+          CURRENT_TAG="${{ github.event.release.tag_name }}"
+          echo "📌 Current release: $CURRENT_TAG"
+
+          # Find previous release tag
+          PREVIOUS_TAG=$(git tag --sort=-v:refname | grep -v "$CURRENT_TAG" | head -n 1)
+
+          if [ -z "$PREVIOUS_TAG" ]; then
+            echo "⚠️  No previous release found, comparing since first commit"
+            PREVIOUS_TAG=$(git rev-list --max-parents=0 HEAD)
+          else
+            echo "📌 Previous release: $PREVIOUS_TAG"
+          fi
+
+          # Export outputs
+          echo "current_tag=$CURRENT_TAG" >> $GITHUB_OUTPUT
+          echo "previous_tag=$PREVIOUS_TAG" >> $GITHUB_OUTPUT
+
+      - name: 📝 Generate Changelog
+        id: changelog
+        run: |
+          set -e
+
+          CURRENT_TAG="${{ steps.previous_release.outputs.current_tag }}"
+          PREVIOUS_TAG="${{ steps.previous_release.outputs.previous_tag }}"
+
+          echo "📝 Generating changelog from $PREVIOUS_TAG to $CURRENT_TAG"
+
+          # Generate commit list (exclude merge commits)
+          COMMITS=$(git log $PREVIOUS_TAG..$CURRENT_TAG \
+            --pretty=format:"${{ env.COMMIT_FORMAT }}" \
+            --no-merges)
+
+          # Convert PR references to clickable links
+          # !123 → [!123](/pulls/123)
+          COMMITS_WITH_LINKS=$(echo "$COMMITS" | sed -E \
+            -e "s|!([0-9]+)|[!\1](/pulls/\1)|g")
+
+          # Count commits
+          COMMIT_COUNT=$(git rev-list --count $PREVIOUS_TAG..$CURRENT_TAG --no-merges)
+          echo "✅ Found $COMMIT_COUNT commits"
+
+          # Build changelog section (construct without indentation)
+          {
+            echo ""
+            echo "### Changelog"
+            echo "${COMMITS_WITH_LINKS}"
+            echo ""
+            echo "> This release includes **${COMMIT_COUNT}** new commits since [\`${PREVIOUS_TAG}\`](/releases/tag/${PREVIOUS_TAG})."
+            echo "> **Full Changelog**: [compare ${PREVIOUS_TAG}...${CURRENT_TAG}](/compare/${PREVIOUS_TAG}...${CURRENT_TAG})"
+          } > release_notes.md
+
+          echo "✅ Changelog generated"
+
+      - name: 🚀 Update Release
+        env:
+          GITEA_TOKEN: ${{ secrets.RELEASES_GITEA_TOKEN }}
+        run: |
+          set -e
+
+          RELEASE_ID="${{ github.event.release.id }}"
+          REPO="${{ github.repository }}"
+          API_URL="${{ github.api_url }}"
+
+          echo "🔍 Fetching current release description..."
+
+          # Fetch current release body
+          CURRENT_BODY=$(curl -s -f \
+            -H "Authorization: token ${GITEA_TOKEN}" \
+            -H "Accept: application/json" \
+            "${API_URL}/repos/${REPO}/releases/${RELEASE_ID}" \
+            | jq -r '.body // ""')
+
+          # Read generated changelog
+          CHANGELOG=$(cat release_notes.md)
+
+          # Merge existing description with changelog
+          if [ -n "$CURRENT_BODY" ]; then
+            echo "📄 Preserving existing description and appending changelog"
+            FINAL_BODY=$(printf "%s\n\n%s" "$CURRENT_BODY" "$CHANGELOG")
+          else
+            echo "📄 No existing description, using changelog only"
+            FINAL_BODY="$CHANGELOG"
+          fi
+
+          # Prepare JSON payload
+          BODY_JSON=$(echo "$FINAL_BODY" | jq -Rs .)
+
+          echo "🚀 Updating release description..."
+
+          # Update release via API
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH \
+            -H "Authorization: token ${GITEA_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json" \
+            "${API_URL}/repos/${REPO}/releases/${RELEASE_ID}" \
+            -d "{\"body\": ${BODY_JSON}}")
+
+          if [ "$HTTP_CODE" -eq 200 ] || [ "$HTTP_CODE" -eq 201 ]; then
+            echo "✅ Release description updated successfully!"
+          else
+            echo "❌ Failed to update release (HTTP $HTTP_CODE)"
+            exit 1
+          fi
